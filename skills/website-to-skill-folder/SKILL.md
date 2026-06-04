@@ -184,6 +184,7 @@ installed on the machine yet.
 | `--force-refresh` | Ignore cache, re-scrape all pages |
 | `--rebuild` | Full from-scratch rebuild: wipe the page folder + cache and re-scrape the ENTIRE site (clean mirror, no diffing). Implies `--force-refresh`. Slow, full credit cost — use when you just want a fresh clone |
 | `--allow-mass-deletion` | Bypass the safety guard that blocks deletions when a map run would remove ≥30% of known pages. Use only for a *real* mass removal or site migration |
+| `--no-link-discovery` | Disable the homepage link-discovery fallback. By default, a first/force run whose sitemap is thin or missing also harvests links from the homepage (nav + footer) to recover real pages the sitemap omitted (~1 extra credit). Use to stick to sitemap-only discovery |
 | `--no-install` | Push to GitHub but skip the npx install step |
 | `--work-dir PATH` | Use a persistent local dir instead of a temp dir (debugging) |
 | `--keep-temp` | Keep the temp working dir after the run (debugging) |
@@ -266,6 +267,15 @@ removal was real (a deliberate purge or a site migration), re-run with `--allow-
 **"Map returned 0 URLs … skill would be empty" error?**
 A first run found no pages and has no cache to fall back on — usually a wrong domain, an outage, or
 a site that blocks crawling. Verify the URL in a browser; the pipeline refuses to publish an empty skill.
+
+**Saw a `[DISCOVERY]` or `[QUALITY]` note?**
+`/map` leans on the site's `sitemap.xml`, which can be broken/stale — listing dead URLs and omitting
+real pages. So on a first/force run, if the sitemap is missing or the map is thin (≤50 URLs), the
+pipeline also harvests links from the homepage (nav + footer, where legal pages hide) and unions them
+in (`[DISCOVERY]`, ~1 extra credit; disable with `--no-link-discovery`). Separately, any scraped page
+that comes back as a 404/soft-404 ("Page Not Found") is rejected before assembly so dead URLs never
+become content; if a large share were errors you'll see a `[QUALITY]` warning and the skill keeps only
+the pages that returned real content.
 
 **`gh` auth or push errors?**
 Run `gh auth status`; if not logged in, `gh auth login`. The owner must have permission

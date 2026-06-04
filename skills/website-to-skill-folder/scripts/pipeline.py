@@ -176,6 +176,7 @@ class PipelineInput(BaseModel):
     force_refresh: bool = False
     rebuild: bool = False  # Wipe the page folder + cache and re-scrape the whole site (implies force_refresh)
     allow_mass_deletion: bool = False  # Bypass the mass-deletion circuit breaker (real removal/migration)
+    link_discovery: bool = True  # First/force runs backfill discovery from homepage links when the sitemap is thin/missing
     dry_run: bool = False  # Show what would happen without scraping
     yes: bool = False  # Auto-approve cost + visibility prompts (skip interactive confirmation)
     owner: str | None = None  # GitHub owner (account/org); auto-derived from gh if None
@@ -391,6 +392,16 @@ def parse_args() -> PipelineInput:
         ),
     )
     parser.add_argument(
+        "--no-link-discovery",
+        action="store_true",
+        help=(
+            "Disable the homepage link-discovery fallback. By default, a first/force run "
+            "whose sitemap is thin or missing also harvests links from the homepage (nav + "
+            "footer) to recover real pages the sitemap omitted (~1 extra credit). Use this to "
+            "stick to sitemap-only discovery."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Map the site and show cost estimate, but don't scrape or push. Uses 1 Firecrawl credit for the map step (or 0 if cache exists).",
@@ -474,6 +485,7 @@ def parse_args() -> PipelineInput:
             force_refresh=args.force_refresh,
             rebuild=args.rebuild,
             allow_mass_deletion=args.allow_mass_deletion,
+            link_discovery=not args.no_link_discovery,
             dry_run=args.dry_run,
             yes=args.yes,
             owner=args.owner,
@@ -508,6 +520,12 @@ MAX_DELETION_RATIO = 0.30    # Circuit breaker: if a single map run would remove
                              # the last-known-good map, and skip deletions this run.
                              # Override a genuine mass removal with --allow-mass-deletion.
 MAX_SLUG_LEN = 80         # Max slug length to avoid Windows MAX_PATH (260 char) crashes
+LINK_DISCOVERY_MAP_THRESHOLD = 50  # On a first/force run, if the map returns <= this many
+                                   # URLs (or the sitemap is missing), also harvest links from
+                                   # the homepage and union them in — recovers real pages that
+                                   # a thin/broken sitemap omitted (issue #4).
+ERROR_PAGE_RATIO_WARN = 0.30       # Quality gate: warn if >= this fraction of scraped pages
+                                   # came back as 404/soft-404 (the site's sitemap is likely stale).
 
 # JSON extraction prompt -- tells Firecrawl's LLM what we want (see plan.md D3)
 # Optimized for hybrid keyword (ripgrep) + semantic (agent reasoning) search
@@ -716,6 +734,62 @@ def filter_content_urls(urls: list[str]) -> list[str]:
     if removed:
         print(f"  Filtered {removed} static asset URL(s) from map results")
     return filtered
+
+
+# Soft-404 detection: a Webflow/SPA "Page Not Found" page often returns HTTP 200
+# (so statusCode won't flag it) but renders a 404 body. Match a 404/not-found
+# heading at the very top of the markdown, or a clearly-named not-found title.
+_SOFT_404_BODY_RE = re.compile(r"^#+\s*(?:404\b|page not found)", re.IGNORECASE)
+_SOFT_404_TITLE_RE = re.compile(r"\b(?:404|page not found)\b", re.IGNORECASE)
+
+
+def is_error_page(page: dict) -> tuple[bool, str]:
+    """Decide whether a scraped page is an HTTP error / soft-404 rather than real content.
+
+    Firecrawl happily returns a rendered "Page Not Found" body (with metadata.statusCode)
+    for dead URLs — a stale/broken sitemap then turns those into "pages." This is the
+    gate that keeps them out of the skill (issue #4).
+
+    Returns (is_error, reason). The HTTP statusCode is authoritative when present; the
+    soft-404 heuristics are a backstop for sites that serve a 200 on their 404 page.
+    """
+    metadata = page.get("metadata", {}) or {}
+    status = metadata.get("statusCode")
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        status = None
+    if status is not None and status >= 400:
+        return True, f"HTTP {status}"
+
+    body = (page.get("markdown") or "").lstrip()
+    if _SOFT_404_BODY_RE.match(body):
+        return True, "soft-404 (body)"
+
+    title = metadata.get("title") or ""
+    if _SOFT_404_TITLE_RE.search(title):
+        return True, "soft-404 (title)"
+
+    return False, ""
+
+
+def drop_error_pages(pages: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Split scraped pages into (real_content, dropped) where dropped is [(url, reason)].
+
+    Applied before assembly so a 404/soft-404 never becomes a skill page — and so a
+    re-run can't re-pollute the folder with the same dead URLs (they're rejected every
+    time, regardless of the sitemap).
+    """
+    kept: list[dict] = []
+    dropped: list[tuple[str, str]] = []
+    for page in pages:
+        is_error, reason = is_error_page(page)
+        if is_error:
+            url = (page.get("metadata", {}) or {}).get("sourceURL", "?")
+            dropped.append((url, reason))
+        else:
+            kept.append(page)
+    return kept, dropped
 
 
 def yaml_escape(s: str) -> str:
@@ -1031,6 +1105,92 @@ def unscraped_unchanged_urls(unchanged_urls: list[str], existing_pages: list[dic
 # ---------------------------------------------------------------------------
 
 
+def _same_domain(url: str, domain: str) -> bool:
+    """True if url's host equals domain (www. and port ignored on both sides)."""
+    try:
+        net = urlparse(url).netloc.lower().split(":")[0].rstrip(".")
+    except ValueError:
+        return False
+    if net.startswith("www."):
+        net = net[4:]
+    d = domain.lower().rstrip(".")
+    if d.startswith("www."):
+        d = d[4:]
+    return bool(net) and net == d
+
+
+def sitemap_missing(map_url: str) -> bool | None:
+    """Best-effort check: does the site expose a fetchable /sitemap.xml?
+
+    Returns True if /sitemap.xml clearly 404s/errors, False if it returns 200,
+    None if we couldn't tell (network blip). Used only to decide whether to fall
+    back to homepage link discovery — never fatal.
+    """
+    sitemap_url = map_url.rstrip("/") + "/sitemap.xml"
+    try:
+        resp = requests.get(sitemap_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+        return resp.status_code != 200
+    except requests.exceptions.RequestException:
+        return None
+
+
+@retry(**RETRY_CONFIG)
+def _scrape_links_api_call(url: str, api_key: str) -> list:
+    """Scrape a single page for its outbound links (no content extraction).
+
+    Deliberately does NOT pass excludeTags — we WANT nav and footer links, since
+    footer-only pages (Terms, Privacy) are exactly what link discovery must recover.
+    """
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {"url": url, "formats": ["links"], "onlyMainContent": False, "blockAds": True}
+    resp = requests.post(
+        f"{FIRECRAWL_BASE}/v2/scrape", headers=headers, json=payload,
+        timeout=REQUEST_TIMEOUT,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("success"):
+        raise RuntimeError(
+            f"Scrape (links) returned success=false: {json.dumps(data, indent=2)[:500]}"
+        )
+    return (data.get("data", {}) or {}).get("links", []) or []
+
+
+def discover_homepage_links(map_url: str, api_key: str) -> list[str]:
+    """Harvest same-domain content URLs reachable from the homepage.
+
+    The fallback for sites whose sitemap is broken/stale (issue #4): /map is
+    sitemap-biased, so when the sitemap lies, the real hand-built pages — reachable
+    from the nav and footer — are only discoverable by reading the homepage's links.
+    Returns a filtered, deduped list of same-domain URLs (asset URLs stripped).
+    """
+    domain = urlparse(map_url).netloc
+    try:
+        raw_links = _scrape_links_api_call(map_url, api_key)
+    except Exception as e:
+        logger.warning(f"Homepage link discovery failed ({e}) — continuing with map URLs only")
+        return []
+
+    seen: set[str] = set()
+    urls: list[str] = []
+    for item in raw_links:
+        link = item if isinstance(item, str) else (item or {}).get("url", "")
+        if not link:
+            continue
+        link = link.split("#")[0].split("?")[0]  # drop fragment + query (map ignores query too)
+        if link != map_url:
+            link = link.rstrip("/")
+        if not _same_domain(link, domain):
+            continue
+        if link not in seen:
+            seen.add(link)
+            urls.append(link)
+    return filter_content_urls(urls)
+
+
 @retry(**RETRY_CONFIG)
 def _map_website_api_call(
     map_url: str, api_key: str, limit: int
@@ -1081,6 +1241,7 @@ def map_website(
     skip_scrape: bool = False,
     force_refresh: bool = False,
     allow_mass_deletion: bool = False,
+    link_discovery: bool = True,
 ) -> dict:
     """Map website with incremental update / idempotency / force-refresh support.
 
@@ -1155,6 +1316,29 @@ def map_website(
                     cached_urls = [line.strip() for line in f if line.strip()]
             except OSError:
                 cached_urls = []
+
+    # Link-discovery fallback (issue #4): /map is sitemap-biased, so a site with a
+    # broken/stale sitemap hands back dead URLs and omits the real pages. On a first
+    # or force run, when the sitemap is missing or the map is suspiciously thin, read
+    # the homepage's links (nav + footer) and union them in — that's where the real
+    # pages live. Skipped on incremental runs (we already have the full URL set) and
+    # disable-able with --no-link-discovery.
+    if link_discovery and not skip_scrape and (force_refresh or not cached_urls):
+        sm_missing = sitemap_missing(map_url)
+        thin = len(new_urls) <= LINK_DISCOVERY_MAP_THRESHOLD
+        if sm_missing:
+            print("  [DISCOVERY] /sitemap.xml is missing or unreachable — map quality may be degraded.")
+        if sm_missing or thin:
+            why = "no sitemap" if sm_missing else f"only {len(new_urls)} URLs mapped"
+            print(f"  [DISCOVERY] Harvesting homepage links to backfill discovery ({why})... (1 credit)")
+            extra = discover_homepage_links(map_url, api_key)
+            before = len(new_urls)
+            new_urls = sorted(set(new_urls) | set(extra))
+            gained = len(new_urls) - before
+            if gained:
+                print(f"  [DISCOVERY] Homepage link crawl added {_plural(gained, 'URL')} the sitemap missed")
+            else:
+                print("  [DISCOVERY] Homepage link crawl found no additional URLs")
 
     # First-run guard: an empty map with no cache means we'd publish a 0-page skill.
     # That's never what the user wants — almost always a wrong URL, an outage, or a
@@ -2427,6 +2611,7 @@ def _run_pipeline(
             skip_scrape=False,
             force_refresh=config.force_refresh,
             allow_mass_deletion=config.allow_mass_deletion,
+            link_discovery=config.link_discovery,
         )
 
         total_urls_mapped = len(map_result["urls"])
@@ -2615,6 +2800,32 @@ def _run_pipeline(
         with open(cache_path, "w", encoding="utf-8") as f:
             json.dump(pages, f, indent=2, ensure_ascii=False)
         print(f"  Cached scrape data to {cache_path}")
+
+    # -------------------------------------------------------------------
+    # Drop 404 / soft-404 pages so dead URLs never become skill content (issue #4).
+    # A stale/broken sitemap can return error pages for URLs that no longer exist;
+    # rejecting them here (every run, regardless of the sitemap) keeps the skill clean
+    # and prevents re-pollution. The page_count==0 guard below still aborts a total wipeout.
+    # -------------------------------------------------------------------
+    pages, dropped_errors = drop_error_pages(pages)
+    if dropped_errors:
+        total_scraped = len(pages) + len(dropped_errors)
+        print(f"\n  Skipped {_plural(len(dropped_errors), 'error page')} "
+              f"(404 / not-found) — not adding to the skill:")
+        for url, reason in dropped_errors[:8]:
+            print(f"    [{reason}] {url}")
+        if len(dropped_errors) > 8:
+            print(f"    ... and {len(dropped_errors) - 8} more")
+
+        ratio = len(dropped_errors) / total_scraped if total_scraped else 0.0
+        if ratio >= ERROR_PAGE_RATIO_WARN:
+            print(f"\n  [QUALITY] {ratio:.0%} of scraped pages were error pages "
+                  f"({len(dropped_errors)}/{total_scraped}). The site's sitemap is likely "
+                  f"stale or broken — published skill keeps only the "
+                  f"{_plural(len(pages), 'page')} that returned real content.")
+            if not config.link_discovery:
+                print("            (Tip: omit --no-link-discovery to recover real pages "
+                      "the sitemap missed.)")
 
     # -------------------------------------------------------------------
     # Step 3: Assemble
