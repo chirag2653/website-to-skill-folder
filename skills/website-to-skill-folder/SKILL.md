@@ -277,6 +277,14 @@ that comes back as a 404/soft-404 ("Page Not Found") is rejected before assembly
 become content; if a large share were errors you'll see a `[QUALITY]` warning and the skill keeps only
 the pages that returned real content.
 
+**Updating a skill built by an older version (pages at the repo root)?**
+Early repos stored `pages/` + `SKILL.md` at the repo root with no committed scrape cache.
+The pipeline now **auto-migrates** these on the next update: it moves pages into the
+`{skill_name}/` folder, drops the stray root `SKILL.md`/`CLAUDE.md`, and rebuilds the
+incremental cache from the committed pages — so the update scrapes only genuinely-new
+pages instead of silently re-scraping the whole site. It's automatic and one-time; the
+first post-migration commit is large (the layout move) but costs only the new-page credits.
+
 **`gh` auth or push errors?**
 Run `gh auth status`; if not logged in, `gh auth login`. The owner must have permission
 to create/push the repo (use `--owner` for orgs you can write to).

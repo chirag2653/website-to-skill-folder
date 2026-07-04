@@ -1652,6 +1652,193 @@ def batch_scrape(
 
 
 # ---------------------------------------------------------------------------
+# Legacy-layout migration (repos built by older generator versions)
+# ---------------------------------------------------------------------------
+#
+# Early versions of this generator wrote the skill at the REPO ROOT (pages/ +
+# SKILL.md directly under the repo) and did NOT commit a scrape cache. The
+# current pipeline expects the NESTED layout ({skill_name}/pages/ + a committed
+# dev/_workspace cache). Updating an old-layout repo with the current code would
+# otherwise (a) build a *second* nested copy and orphan the root pages, and
+# (b) silently re-scrape the entire site — with no committed map/cache to diff
+# against, every page looks new. These helpers reconcile the layout and rebuild
+# the incremental cache from the committed page files (validated to round-trip
+# byte-for-byte through assemble_pages), so an update stays cheap and clean.
+
+
+def _yaml_unquote(v: str) -> str:
+    """Reverse yaml_escape() for a double-quoted scalar as written by assemble_pages."""
+    v = v.strip()
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        v = v[1:-1]
+    # yaml_escape did \\ then " ; undo in reverse order (quotes first, then backslashes)
+    return v.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _parse_page_frontmatter(text: str) -> dict | None:
+    """Parse a page .md produced by assemble_pages back into its fields.
+
+    Returns {"url","title","description","summary","body"} or None if the text
+    isn't in our frontmatter format. The summary is un-wrapped back to a single
+    space-joined string so wrap_summary() re-emits identical output.
+    """
+    if not text.startswith("---\n") or "\n---\n\n" not in text:
+        return None
+    fm_block, body = text.split("\n---\n\n", 1)
+    fields = {"url": "", "title": "", "description": "", "summary": "", "body": body}
+    summary_lines: list[str] = []
+    in_summary = False
+    for ln in fm_block[len("---\n"):].split("\n"):
+        if in_summary:
+            summary_lines.append(ln.strip())
+        elif ln.startswith("title: "):
+            fields["title"] = _yaml_unquote(ln[len("title: "):])
+        elif ln.startswith("description: "):
+            fields["description"] = _yaml_unquote(ln[len("description: "):])
+        elif ln.startswith("url: "):
+            fields["url"] = _yaml_unquote(ln[len("url: "):])
+        elif ln.startswith("summary:"):
+            in_summary = True
+    fields["summary"] = " ".join(s for s in summary_lines if s)
+    return fields
+
+
+def reconstruct_pages_from_files(pages_dir: str) -> list[dict]:
+    """Rebuild Firecrawl-style page dicts from committed page .md files.
+
+    Lets a repo with no committed scrape cache still do an incremental update:
+    the reconstructed pages serve as the baseline that load_existing_pages reuses,
+    so only genuinely-new URLs get scraped. Round-trips byte-identically through
+    assemble_pages, so unchanged pages produce zero git churn.
+    """
+    pages: list[dict] = []
+    if not os.path.isdir(pages_dir):
+        return pages
+    for fname in sorted(os.listdir(pages_dir)):
+        if not fname.endswith(".md"):
+            continue
+        try:
+            with open(os.path.join(pages_dir, fname), encoding="utf-8") as f:
+                parsed = _parse_page_frontmatter(f.read())
+        except OSError:
+            continue
+        if not parsed or not parsed.get("url"):
+            continue
+        pages.append({
+            "markdown": parsed["body"],
+            "metadata": {
+                "sourceURL": parsed["url"],
+                "title": parsed["title"],
+                "description": parsed["description"],
+                "statusCode": 200,
+            },
+            "json": {
+                "title": parsed["title"],
+                "description": parsed["description"],
+                "summary": parsed["summary"],
+            },
+        })
+    return pages
+
+
+def is_legacy_root_layout(work_dir: str, skill_name: str) -> bool:
+    """True if the cloned repo stores pages at the repo root (old layout) rather
+    than under {skill_name}/ (current layout). A first-run/empty tree is False."""
+    root_pages = os.path.join(work_dir, "pages")
+    nested_pages = os.path.join(work_dir, skill_name, "pages")
+
+    def _has_md(d: str) -> bool:
+        try:
+            return any(f.endswith(".md") for f in os.listdir(d))
+        except OSError:
+            return False
+
+    return _has_md(root_pages) and not _has_md(nested_pages)
+
+
+def reconcile_legacy_layout(config, work_dir: str, workspace_dir: str, pages_dir: str) -> bool:
+    """Migrate an old root-layout repo to the current nested layout in place.
+
+    Moves root pages/ into {skill_name}/pages/, drops the stray root SKILL.md /
+    CLAUDE.md (SKILL.md is regenerated nested), and — unless we're going to
+    re-scrape everything anyway — rebuilds the dev/_workspace incremental cache
+    from the committed pages so the update scrapes only new/changed pages.
+
+    No-op (returns False) for current-layout repos and first runs.
+    """
+    skill_name = config.skill_name
+    if not is_legacy_root_layout(work_dir, skill_name):
+        return False
+
+    print(f"\n{'='*60}")
+    print(f"MIGRATION: repo uses the old root layout — reconciling to {skill_name}/")
+    print(f"{'='*60}")
+
+    root_pages = os.path.join(work_dir, "pages")
+    os.makedirs(pages_dir, exist_ok=True)
+    moved = 0
+    for fname in os.listdir(root_pages):
+        if not fname.endswith(".md"):
+            continue
+        src = os.path.join(root_pages, fname)
+        dst = os.path.join(pages_dir, fname)
+        if os.path.exists(dst):
+            os.remove(src)  # nested copy already present — drop the root duplicate
+        else:
+            shutil.move(src, dst)
+            moved += 1
+    # Remove the (now page-less) root pages dir and stray root docs. The nested
+    # SKILL.md is regenerated later; CLAUDE.md is dropped by design.
+    try:
+        os.rmdir(root_pages)
+    except OSError:
+        pass
+    for stray in ("SKILL.md", "CLAUDE.md"):
+        p = os.path.join(work_dir, stray)
+        if os.path.isfile(p):
+            os.remove(p)
+    print(f"  Moved {_plural(moved, 'page file')} to {skill_name}/pages/ "
+          f"and removed root SKILL.md / CLAUDE.md")
+
+    # Rebuild the incremental cache from committed pages, unless a full re-scrape
+    # is coming (force-refresh/rebuild) or a cache somehow already exists.
+    has_cache = any(
+        os.path.exists(os.path.join(workspace_dir, n))
+        for n in ("map-urls.txt", "state.json")
+    )
+    if config.force_refresh or has_cache:
+        return True
+
+    pages = reconstruct_pages_from_files(pages_dir)
+    if not pages:
+        print("  No committed pages to rebuild a cache from — update will scrape from scratch.")
+        return True
+
+    os.makedirs(workspace_dir, exist_ok=True)
+    urls = sorted({p["metadata"]["sourceURL"] for p in pages})
+    with open(os.path.join(workspace_dir, "map-urls.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(urls))
+    with open(os.path.join(workspace_dir, "map-request.json"), "w", encoding="utf-8") as f:
+        json.dump({"url": config.map_url, "limit": config.limit}, f)
+
+    state = load_state(workspace_dir)
+    state.setdefault("batches", {})
+    batch_id = get_batch_id(urls)
+    state["batches"][batch_id] = {
+        "batch_id": batch_id,
+        "urls": urls,
+        "status": "completed",
+        "pages": pages,
+        "reconstructed": True,  # marker: cache rebuilt from committed .md, not a live scrape
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    save_state(workspace_dir, state)
+    print(f"  Rebuilt incremental cache from {_plural(len(pages), 'committed page')} "
+          f"— update will scrape only new/changed pages (no full re-scrape).")
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Step 3: Assemble -- build the skill folder
 # ---------------------------------------------------------------------------
 
@@ -2534,6 +2721,13 @@ def _run_pipeline(
     print(f"  Work dir:    {work_dir}")
     print(f"  Skill dir:   {skill_output}")
     print(f"  Workspace:   {workspace_dir}")
+
+    # Reconcile repos built by older generator versions (pages/ + SKILL.md at the
+    # repo root, no committed cache) BEFORE anything reads pages or cache. Migrates
+    # them to the nested layout and rebuilds the incremental cache from committed
+    # pages so an update doesn't orphan the old pages or re-scrape the whole site.
+    # No-op for current-layout repos and first runs.
+    reconcile_legacy_layout(config, work_dir, workspace_dir, pages_dir)
 
     # --rebuild: drop the cloned page folder + local cache so this run is a clean,
     # from-scratch mirror of the live site (no incremental comparison, no orphans
