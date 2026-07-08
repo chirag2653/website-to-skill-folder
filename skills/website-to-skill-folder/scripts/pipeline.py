@@ -1800,19 +1800,50 @@ def reconcile_legacy_layout(config, work_dir: str, workspace_dir: str, pages_dir
     print(f"  Moved {_plural(moved, 'page file')} to {skill_name}/pages/ "
           f"and removed root SKILL.md / CLAUDE.md")
 
-    # Rebuild the incremental cache from committed pages, unless a full re-scrape
-    # is coming (force-refresh/rebuild) or a cache somehow already exists.
+    # Rebuild the incremental cache from the now-migrated committed pages. Shared
+    # with the current-layout path (see rebuild_cache_from_committed_pages) so a repo
+    # missing its cache is handled identically no matter which layout it arrived in.
+    rebuild_cache_from_committed_pages(config, workspace_dir, pages_dir)
+    return True
+
+
+def rebuild_cache_from_committed_pages(
+    config, workspace_dir: str, pages_dir: str
+) -> bool:
+    """Rebuild the incremental cache from committed page .md files when a repo has
+    pages but no committed dev/_workspace cache — regardless of its layout.
+
+    Repos built by older generator versions (or whose _workspace was gitignored)
+    ship pages but no state.json / map-urls.txt. Without this, the next update finds
+    an empty cache, `compare_maps` classifies every mapped URL as new, and the whole
+    site gets re-scraped (hundreds of wasted Firecrawl credits). Reconstructing the
+    cache from the committed pages restores the baseline `compare_maps` and
+    `load_existing_pages` need, so only genuinely-new/changed pages are scraped.
+    reconstruct_pages_from_files() round-trips byte-identically through
+    assemble_pages, so unchanged pages produce zero git churn.
+
+    Layout-agnostic: reads whatever pages exist at `pages_dir`. This is the
+    generalization of the legacy-migration cache rebuild — the migration only fires
+    for old *root*-layout repos, but a current-layout repo can just as easily lack a
+    cache. Call it on every update, after reconcile_legacy_layout.
+
+    No-op (returns False) when a full re-scrape is coming (force_refresh/rebuild),
+    when a cache already exists, or when there are no committed pages (true first run).
+    """
+    # A full re-scrape is coming (force-refresh / rebuild) — a baseline is pointless.
+    if config.force_refresh:
+        return False
+    # Cache already present (from a live scrape or an earlier reconstruct) — leave it.
     has_cache = any(
         os.path.exists(os.path.join(workspace_dir, n))
         for n in ("map-urls.txt", "state.json")
     )
-    if config.force_refresh or has_cache:
-        return True
+    if has_cache:
+        return False
 
     pages = reconstruct_pages_from_files(pages_dir)
     if not pages:
-        print("  No committed pages to rebuild a cache from — update will scrape from scratch.")
-        return True
+        return False  # genuine first run — nothing committed to rebuild a baseline from
 
     os.makedirs(workspace_dir, exist_ok=True)
     urls = sorted({p["metadata"]["sourceURL"] for p in pages})
@@ -2728,6 +2759,14 @@ def _run_pipeline(
     # pages so an update doesn't orphan the old pages or re-scrape the whole site.
     # No-op for current-layout repos and first runs.
     reconcile_legacy_layout(config, work_dir, workspace_dir, pages_dir)
+
+    # A current-layout repo can still lack a committed cache (older generator, or a
+    # gitignored dev/_workspace) — in which case the update would re-scrape the ENTIRE
+    # site instead of just new pages. Rebuild the cache from the committed pages so the
+    # incremental diff works regardless of layout. No-op if a cache already exists (incl.
+    # one the legacy migration just rebuilt), a full re-scrape is coming, or there are no
+    # committed pages (true first run).
+    rebuild_cache_from_committed_pages(config, workspace_dir, pages_dir)
 
     # --rebuild: drop the cloned page folder + local cache so this run is a clean,
     # from-scratch mirror of the live site (no incremental comparison, no orphans
