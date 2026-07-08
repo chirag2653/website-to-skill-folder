@@ -6,7 +6,6 @@ output/
 _dev-notes/
 CLAUDE.md
 CHANGELOG.md
-tests/
 
 # Python
 __pycache__/

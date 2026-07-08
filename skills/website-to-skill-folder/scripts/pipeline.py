@@ -973,6 +973,52 @@ def update_deletion_candidates(
     return urls_to_delete
 
 
+def _deletion_candidates_path(work_dir: str) -> str:
+    """Path of the committed deletion-debounce sidecar (dev/, NOT dev/_workspace/).
+
+    The miss counters must survive between runs, and each run starts from a fresh
+    clone of the GitHub repo. state.json carries the counters, but many repos
+    gitignore dev/_workspace/ wholesale (older generators / hand-patched repos), so
+    state.json never reaches GitHub and every run restarts at 0 misses — vanished
+    pages then never hit DELETION_MISS_THRESHOLD and are never cleaned up. This
+    sidecar lives outside _workspace/ so it is committed regardless of those rules.
+    """
+    return os.path.join(work_dir, "dev", "deletion-candidates.json")
+
+
+def load_committed_deletion_candidates(work_dir: str) -> dict:
+    """Load the committed deletion-debounce counters, or {} if absent/corrupt."""
+    path = _deletion_candidates_path(work_dir)
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            logger.warning("deletion-candidates.json is not a dict -- ignoring")
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning(f"deletion-candidates.json corrupted ({e}) -- ignoring")
+    return {}
+
+
+def save_committed_deletion_candidates(work_dir: str, candidates: dict) -> None:
+    """Write the deletion-debounce counters to the committed sidecar.
+
+    Removes the file when there are no candidates, so a repo with nothing
+    pending doesn't carry an empty artifact.
+    """
+    path = _deletion_candidates_path(work_dir)
+    if not candidates:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temp_path = path + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(candidates, f, indent=2, ensure_ascii=False, sort_keys=True)
+    os.replace(temp_path, path)
+
+
 # ---------------------------------------------------------------------------
 # Map comparison (incremental update support)
 # ---------------------------------------------------------------------------
@@ -2782,6 +2828,8 @@ def _run_pipeline(
             fp = os.path.join(workspace_dir, cache_file)
             if os.path.exists(fp):
                 os.remove(fp)
+        # A rebuild is a clean mirror — no pages linger, so no debounce to carry over.
+        save_committed_deletion_candidates(work_dir, {})
         print(
             f"\n  Rebuild: cleared {_plural(removed, 'existing page file')} and local cache — "
             f"re-scraping the entire site from scratch."
@@ -2857,6 +2905,15 @@ def _run_pipeline(
             "payload": {"url": config.map_url, "limit": config.limit},
         }
 
+        # Seed the debounce counters from the committed sidecar when the workspace
+        # cache didn't carry them (fresh clone + state.json gitignored). Without
+        # this, repos whose .gitignore hides dev/_workspace/ restart at 0 misses
+        # every run and never actually delete vanished pages.
+        if not state.get("deletion_candidates"):
+            committed_candidates = load_committed_deletion_candidates(work_dir)
+            if committed_candidates:
+                state["deletion_candidates"] = committed_candidates
+
         # Deletion handling. A dry-run is a PURE preview: it must not advance the
         # debounce counters or remove files. A real run advances the counters,
         # persists state, and deletes only pages confirmed absent for N runs.
@@ -2864,9 +2921,21 @@ def _run_pipeline(
         if config.dry_run:
             absent = map_result["deleted_urls"]
             if absent:
+                # Read-only peek at the persisted counters: a URL is deleted when a
+                # real run pushes it to the threshold, i.e. current misses >= N-1.
+                pending = state.get("deletion_candidates", {})
+                ripe = sum(
+                    1 for u in absent
+                    if pending.get(u, {}).get("consecutive_misses", 0)
+                    >= DELETION_MISS_THRESHOLD - 1
+                )
+                progress = (
+                    f"{ripe} would be removed by the next real run"
+                    if ripe else "none would be removed yet"
+                )
                 print(
                     f"\n  {_plural(len(absent), 'URL')} absent from this map — deletion is "
-                    f"debounced over {DELETION_MISS_THRESHOLD} runs, so none would be removed yet "
+                    f"debounced over {DELETION_MISS_THRESHOLD} runs, so {progress} "
                     f"(a dry-run changes no counters)."
                 )
         else:
@@ -2876,6 +2945,11 @@ def _run_pipeline(
                 map_result["urls"],
             )
             save_state(workspace_dir, state)
+            # Persist the counters where they actually reach GitHub (see
+            # _deletion_candidates_path) so the debounce progresses across runs.
+            save_committed_deletion_candidates(
+                work_dir, state.get("deletion_candidates", {})
+            )
 
             pending = state.get("deletion_candidates", {})
             if pending:
