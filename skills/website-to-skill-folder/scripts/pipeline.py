@@ -1019,6 +1019,74 @@ def save_committed_deletion_candidates(work_dir: str, candidates: dict) -> None:
     os.replace(temp_path, path)
 
 
+def apply_page_deletions(
+    state: dict,
+    workspace_dir: str,
+    work_dir: str,
+    pages_dir: str,
+    map_result: dict,
+    error_urls: list[str],
+) -> list[str]:
+    """Advance the deletion debounce and remove page files for confirmed-dead URLs.
+
+    A page is dead in one of two ways:
+      * absent from the fresh map -- the site dropped the URL, or
+      * still mapped, but the scrape returned a 404 / soft-404.
+
+    The second kind used to be unreachable by every cleanup path: drop_error_pages
+    keeps it out of `pages` (so assembly never rewrites it) while the map still
+    lists it (so the map-absence debounce never considers it). Its stale file
+    survived forever, and only --rebuild could clear it.
+
+    Both kinds run through the same DELETION_MISS_THRESHOLD debounce, so a site
+    that is briefly down -- and answers 404 for pages that really do exist -- costs
+    one miss and recovers on the next run instead of losing content.
+
+    Must be called after drop_error_pages: the error URLs aren't known until the
+    scrape has happened.
+    """
+    error_set = set(error_urls)
+    absent = list(map_result["deleted_urls"])
+    absent_set = set(absent)
+    dead = absent + [u for u in error_urls if u not in absent_set]
+
+    # A URL serving a 404 is NOT active, even though the map still lists it.
+    # update_deletion_candidates clears any candidate it finds in `active`, so
+    # leaving dead-but-mapped URLs in here would reset their counter every run
+    # and they would never reach the threshold.
+    active = [u for u in map_result["urls"] if u not in error_set]
+
+    urls_to_delete = update_deletion_candidates(state, dead, active)
+    save_state(workspace_dir, state)
+    # Persist the counters where they actually reach GitHub (see
+    # _deletion_candidates_path) so the debounce progresses across runs.
+    save_committed_deletion_candidates(work_dir, state.get("deletion_candidates", {}))
+
+    pending = state.get("deletion_candidates", {})
+    if pending:
+        print(f"\n  {len(pending)} URL(s) pending deletion (not yet removed):")
+        for url, data in list(pending.items())[:5]:
+            print(f"    [{data['consecutive_misses']}/{DELETION_MISS_THRESHOLD} misses] {url}")
+        if len(pending) > 5:
+            print(f"    ... and {len(pending) - 5} more")
+        print(f"    (will delete after {DELETION_MISS_THRESHOLD} consecutive misses)")
+
+    if urls_to_delete:
+        print(f"\n  {len(urls_to_delete)} URL(s) confirmed dead for {DELETION_MISS_THRESHOLD}+ runs -- deleting page files")
+        deleted_file_count = 0
+        for url in urls_to_delete:
+            slug = url_to_slug(url)
+            filepath = os.path.join(pages_dir, f"{slug}.md")
+            if os.path.exists(filepath):
+                os.remove(filepath)
+                deleted_file_count += 1
+                logger.info(f"Deleted dead page: {url}")
+        if deleted_file_count:
+            print(f"  Deleted {deleted_file_count} dead page file(s)")
+
+    return urls_to_delete
+
+
 # ---------------------------------------------------------------------------
 # Map comparison (incremental update support)
 # ---------------------------------------------------------------------------
@@ -1992,8 +2060,20 @@ def assemble_pages(pages: list[dict], pages_dir: str) -> dict:
         else:
             added += 1
 
-    total = added + updated + unchanged
-    return {"total": total, "added": added, "updated": updated, "unchanged": unchanged}
+    # The skill's page count is what's on disk, not what this run happened to process.
+    # Pages held back by the deletion debounce -- and pages dropped as 404s -- exist as
+    # files but never appear in `pages`, so summing the counters undercounts them. That
+    # number reaches users (SKILL.md, the commit message) and gates the page_count == 0
+    # wipeout guard, which asks "is the folder empty?", not "did we process nothing?".
+    total = sum(1 for f in os.listdir(pages_dir) if f.endswith(".md"))
+    retained = total - (added + updated + unchanged)
+    return {
+        "total": total,
+        "added": added,
+        "updated": updated,
+        "unchanged": unchanged,
+        "retained": retained,
+    }
 
 
 def extract_site_description(
@@ -2837,7 +2917,9 @@ def _run_pipeline(
 
     total_urls_mapped = 0  # Updated after map step (0 if --skip-scrape)
 
-    urls_to_delete: list[str] = []  # URLs confirmed absent enough times to delete
+    urls_to_delete: list[str] = []  # URLs confirmed dead enough times to delete
+    # Only set in active mode; --skip-scrape never maps, so there is nothing to debounce.
+    map_result: dict | None = None
 
     if config.skip_scrape:
         # ---------------------------------------------------------------
@@ -2915,9 +2997,9 @@ def _run_pipeline(
                 state["deletion_candidates"] = committed_candidates
 
         # Deletion handling. A dry-run is a PURE preview: it must not advance the
-        # debounce counters or remove files. A real run advances the counters,
-        # persists state, and deletes only pages confirmed absent for N runs.
-        urls_to_delete: list[str] = []
+        # debounce counters or remove files. A real run advances the counters and
+        # deletes confirmed-dead pages later, once the scrape has revealed which
+        # still-mapped URLs are serving 404s (see apply_page_deletions).
         if config.dry_run:
             absent = map_result["deleted_urls"]
             if absent:
@@ -2939,38 +3021,11 @@ def _run_pipeline(
                     f"(a dry-run changes no counters)."
                 )
         else:
-            urls_to_delete = update_deletion_candidates(
-                state,
-                map_result["deleted_urls"],
-                map_result["urls"],
-            )
+            # Deletion is decided after the scrape, in apply_page_deletions(). A URL
+            # can be dead in two ways -- gone from the map, or still mapped but serving
+            # a 404 -- and the second kind is only visible once we've scraped it. Both
+            # go through one debounce there, so we only snapshot the map here.
             save_state(workspace_dir, state)
-            # Persist the counters where they actually reach GitHub (see
-            # _deletion_candidates_path) so the debounce progresses across runs.
-            save_committed_deletion_candidates(
-                work_dir, state.get("deletion_candidates", {})
-            )
-
-            pending = state.get("deletion_candidates", {})
-            if pending:
-                print(f"\n  {len(pending)} URL(s) absent from map (not yet deleted):")
-                for url, data in list(pending.items())[:5]:
-                    print(f"    [{data['consecutive_misses']}/{DELETION_MISS_THRESHOLD} misses] {url}")
-                if len(pending) > 5:
-                    print(f"    ... and {len(pending) - 5} more")
-                print(f"    (will delete after {DELETION_MISS_THRESHOLD} consecutive misses)")
-            if urls_to_delete:
-                print(f"\n  {len(urls_to_delete)} URL(s) confirmed absent for {DELETION_MISS_THRESHOLD}+ runs -- deleting page files")
-                deleted_file_count = 0
-                for url in urls_to_delete:
-                    slug = url_to_slug(url)
-                    filepath = os.path.join(pages_dir, f"{slug}.md")
-                    if os.path.exists(filepath):
-                        os.remove(filepath)
-                        deleted_file_count += 1
-                        logger.info(f"Deleted orphaned page: {url}")
-                if deleted_file_count:
-                    print(f"  Deleted {deleted_file_count} orphaned page file(s)")
 
         # Dry-run: show summary and exit without scraping
         if config.dry_run:
@@ -3135,6 +3190,22 @@ def _run_pipeline(
                       "the sitemap missed.)")
 
     # -------------------------------------------------------------------
+    # Deletion: now that the scrape has told us which still-mapped URLs are dead,
+    # run both kinds of dead page (map-absent + 404) through one debounce.
+    # Skipped for --dry-run (pure preview) and --skip-scrape (no map, nothing to
+    # compare against).
+    # -------------------------------------------------------------------
+    if map_result is not None and not config.dry_run:
+        urls_to_delete = apply_page_deletions(
+            state,
+            workspace_dir,
+            work_dir,
+            pages_dir,
+            map_result,
+            [url for url, _reason in dropped_errors],
+        )
+
+    # -------------------------------------------------------------------
     # Step 3: Assemble
     # -------------------------------------------------------------------
     print(f"\n{'='*60}")
@@ -3143,9 +3214,13 @@ def _run_pipeline(
 
     assembly = assemble_pages(pages, pages_dir)
     page_count = assembly["total"]
-    print(f"  {_plural(page_count, 'page file')} in {pages_dir}/ "
-          f"({assembly['added']} added, {assembly['updated']} updated, "
-          f"{assembly['unchanged']} unchanged)")
+    breakdown = (f"{assembly['added']} added, {assembly['updated']} updated, "
+                 f"{assembly['unchanged']} unchanged")
+    if assembly["retained"]:
+        # Files on disk this run didn't touch: pending-deletion pages awaiting the
+        # debounce. Naming them keeps the total reconcilable with the breakdown.
+        breakdown += f", {assembly['retained']} retained pending deletion"
+    print(f"  {_plural(page_count, 'page file')} in {pages_dir}/ ({breakdown})")
 
     if page_count == 0:
         print(f"\n{'='*60}")
