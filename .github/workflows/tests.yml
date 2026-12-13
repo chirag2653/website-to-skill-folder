@@ -1,0 +1,23 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  unit:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install requests pydantic tenacity
+      - name: No Firecrawl v1 endpoint left
+        shell: bash
+        run: "! grep -n 'firecrawl.dev/v1\\|}/v1/' skills/website-to-skill-folder/scripts/*.py"
+      - run: python -m unittest discover -s skills/website-to-skill-folder/scripts/tests -v
+        env:
+          PYTHONUTF8: "1"

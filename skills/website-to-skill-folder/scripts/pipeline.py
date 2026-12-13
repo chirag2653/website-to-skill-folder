@@ -125,6 +125,7 @@ def _is_retryable_error(exception: BaseException) -> bool:
 
     Does NOT retry on:
       - HTTP 400, 401, 403, 404 (permanent client errors)
+      - HTTP 402 (credits exhausted) -- raised as FirecrawlCreditsExhausted instead
     """
     if isinstance(
         exception,
@@ -503,6 +504,13 @@ def parse_args() -> PipelineInput:
 # ---------------------------------------------------------------------------
 
 FIRECRAWL_BASE = "https://api.firecrawl.dev"
+# Every call goes to the v2 API. Firecrawl retired v1 on 10 Dec 2026 15:00 UTC: since then
+# /v1/* (scrape, crawl, batch scrape, map, account) answers HTTP 410 Gone.
+FIRECRAWL_API = f"{FIRECRAWL_BASE}/v2"
+CREDITS_PER_PAGE = 5      # 1 (scrape) + 4 (json format) per page, Firecrawl billing table
+CREDITS_PER_MAP = 1
+LOW_CREDIT_WARN = 500     # warn (not stop) when the account has fewer credits than this
+EXIT_NO_CREDITS = 4       # exit code when the key is out of credits: swap the key, never top up
 CREDS_PATH = os.path.join(
     os.environ.get("APPDATA", ""),
     "firecrawl-cli",
@@ -598,26 +606,57 @@ JSON_SCHEMA = {
 
 
 
+def os_user_key(name: str = "FIRECRAWL_API_KEY") -> str | None:
+    """The current Windows User-level value of `name` (HKCU\\Environment), or None.
+
+    A process inherits its environment from whatever started it. Desktop apps and long-lived
+    agent sessions run for days, so a key swapped at the OS level never reaches them: the
+    inherited value is stale (out of credits) while the OS value is fresh. So on Windows the
+    OS value wins; elsewhere (Linux, macOS, cloud containers) it returns None.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            val, _ = winreg.QueryValueEx(k, name)
+        return (str(val) or "").strip() or None
+    except OSError:
+        return None
+
+
 def get_api_key() -> str:
     """Read Firecrawl API key with multi-source fallback.
-    
+
     Priority order:
-    1. FIRECRAWL_API_KEY environment variable
-    2. .env.local file in project root
-    3. Firecrawl CLI credentials file (for compatibility)
-    
+    1. Windows User environment variable FIRECRAWL_API_KEY (read live from the registry,
+       so a swapped key is picked up without restarting the app that started this run)
+    2. FIRECRAWL_API_KEY environment variable (inherited; the source everywhere else)
+    3. .env.local file next to this script
+    4. Firecrawl CLI credentials file (for compatibility)
+
+    The key's value is never printed.
+
     Returns:
         API key string
-        
+
     Raises:
         SystemExit if no key found
     """
-    # Priority 1: Environment variable
+    # Priority 1: the OS User value (Windows only)
+    os_key = os_user_key()
+    if os_key:
+        inherited = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+        if inherited and inherited != os_key:
+            print("  Firecrawl key: using the Windows User variable (the inherited value was stale)")
+        os.environ["FIRECRAWL_API_KEY"] = os_key  # child processes get the fresh key too
+        return os_key
+
+    # Priority 2: Environment variable
     api_key = os.environ.get("FIRECRAWL_API_KEY")
     if api_key and api_key.strip():
         return api_key.strip()
-    
-    # Priority 2: .env.local file in project root
+    # Priority 3: .env.local file next to this script
     script_dir = Path(__file__).parent
     env_local_path = script_dir / ".env.local"
     if env_local_path.exists():
@@ -635,7 +674,7 @@ def get_api_key() -> str:
         except (OSError, ValueError) as e:
             logger.warning(f"Could not read .env.local: {e}")
     
-    # Priority 3: Firecrawl CLI credentials file (fallback for compatibility)
+    # Priority 4: Firecrawl CLI credentials file (fallback for compatibility)
     if os.path.exists(CREDS_PATH):
         try:
             with open(CREDS_PATH, encoding="utf-8") as f:
@@ -655,10 +694,92 @@ def get_api_key() -> str:
     sys.exit(1)
 
 
-def validate_api_key(api_key: str) -> None:
-    """Validate the Firecrawl API key format and check auth before spending credits.
+class FirecrawlCreditsExhausted(RuntimeError):
+    """Firecrawl answered 402 Payment Required: the key has no credits left."""
 
-    Catches bad keys early so users don't wait for a map call to fail with a 401.
+
+def _raise_for_status(resp) -> None:
+    """resp.raise_for_status(), but a 402 becomes FirecrawlCreditsExhausted (never retried)."""
+    if resp.status_code == 402:
+        raise FirecrawlCreditsExhausted(
+            f"Firecrawl 402 Payment Required on {resp.request.method if resp.request else ''} "
+            f"{resp.url}: the API key is out of credits"
+        )
+    resp.raise_for_status()
+
+
+def print_no_credits(remaining=None, needed=None) -> None:
+    """The one message a person sees when the run stops for credits."""
+    print("\n" + "=" * 60)
+    print("STOPPED: Firecrawl credits are exhausted or too low for this run")
+    print("=" * 60)
+    if remaining is not None:
+        print(f"  Remaining credits: {remaining}")
+    if needed is not None:
+        print(f"  Needed (estimate): ~{needed}")
+    print("  Nothing was bought and nothing was topped up.")
+    print("  Fix: put a Firecrawl key that has credits in FIRECRAWL_API_KEY")
+    print("       (on Windows: the User environment variable), then re-run the same command.")
+    print("       Completed batches are cached, so the re-run resumes where this one stopped.")
+
+
+@retry(**RETRY_CONFIG)
+def _credit_usage_api_call(api_key: str) -> "requests.Response":
+    resp = requests.get(
+        f"{FIRECRAWL_API}/team/credit-usage",
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=REQUEST_TIMEOUT,
+    )
+    if resp.status_code >= 500 or resp.status_code == 429:
+        resp.raise_for_status()  # retried
+    return resp
+
+
+def get_remaining_credits(api_key: str) -> dict:
+    """GET /v2/team/credit-usage (free). Returns
+    {"status": "ok"|"invalid-key"|"no-credits"|"unknown", "remaining": int|None,
+     "plan": int|None, "period_end": str|None, "error": str}.
+    """
+    out = {"status": "unknown", "remaining": None, "plan": None, "period_end": None, "error": ""}
+    try:
+        resp = _credit_usage_api_call(api_key)
+    except Exception as e:  # network or 5xx after retries: don't block the run on it
+        out["error"] = str(e)[:200]
+        return out
+    if resp.status_code == 401:
+        out["status"] = "invalid-key"
+        return out
+    if resp.status_code == 402:
+        out["status"] = "no-credits"
+        out["remaining"] = 0
+        return out
+    if resp.status_code != 200:
+        out["error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+        return out
+    try:
+        data = (resp.json() or {}).get("data") or {}
+    except ValueError:
+        out["error"] = "credit-usage response was not JSON"
+        return out
+    rem = data.get("remainingCredits", data.get("remaining_credits"))
+    try:
+        out["remaining"] = int(rem) if rem is not None else None
+    except (TypeError, ValueError):
+        out["remaining"] = None
+    out["plan"] = data.get("planCredits")
+    out["period_end"] = data.get("billingPeriodEnd")
+    if out["remaining"] is None:
+        out["error"] = "credit-usage response had no remainingCredits"
+    else:
+        out["status"] = "ok" if out["remaining"] > 0 else "no-credits"
+    return out
+
+
+def validate_api_key(api_key: str) -> dict:
+    """Preflight before any credit is spent: the key works and has credits left.
+
+    Uses GET /v2/team/credit-usage, which costs nothing. Exits 1 on an invalid key and
+    EXIT_NO_CREDITS (4) when the account is out of credits. Returns the credit info.
     """
     if not api_key.startswith("fc-"):
         logger.warning(
@@ -666,22 +787,39 @@ def validate_api_key(api_key: str) -> None:
             "Proceeding anyway, but if you get auth errors, double-check your key."
         )
 
-    # Lightweight auth check: hit the /v1/scrape endpoint with an empty body.
-    # A valid key returns 422 (validation error); an invalid key returns 401.
-    try:
-        resp = requests.post(
-            f"{FIRECRAWL_BASE}/v1/scrape",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={},
-            timeout=10,
-        )
-        if resp.status_code == 401:
-            print("ERROR: Firecrawl API key is invalid (401 Unauthorized).")
-            print("Please check your key and try again.")
-            print("Get a free key at https://firecrawl.dev")
-            sys.exit(1)
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"Could not validate API key (network error: {e}). Proceeding anyway.")
+    info = get_remaining_credits(api_key)
+    if info["status"] == "invalid-key":
+        print("ERROR: Firecrawl API key is invalid (401 Unauthorized).")
+        print("Please check your key and try again.")
+        print("Get a free key at https://firecrawl.dev")
+        sys.exit(1)
+    if info["status"] == "no-credits":
+        print_no_credits(remaining=info["remaining"])
+        sys.exit(EXIT_NO_CREDITS)
+    if info["status"] == "ok":
+        rem = info["remaining"]
+        extra = f" of {info['plan']} this period" if info.get("plan") else ""
+        print(f"  Firecrawl credits remaining: {rem}{extra}")
+        if rem < LOW_CREDIT_WARN:
+            print(f"  [CREDITS] Low: fewer than {LOW_CREDIT_WARN} credits left. "
+                  f"A big site may not fit; swap the key if this run stops.")
+    else:
+        logger.warning(f"Could not read Firecrawl credits ({info['error']}). Proceeding anyway.")
+    return info
+
+
+def require_credits(api_key: str, needed: int) -> None:
+    """Stop (exit 4) before the scrape when the key clearly can't pay for it.
+
+    Re-reads the balance right before spending, since other runs may share the key.
+    An unknown balance never blocks the run; a 402 mid-run is still caught.
+    """
+    info = get_remaining_credits(api_key)
+    if info["status"] == "no-credits" or (
+        info["status"] == "ok" and info["remaining"] is not None and info["remaining"] < needed
+    ):
+        print_no_credits(remaining=info["remaining"], needed=needed)
+        sys.exit(EXIT_NO_CREDITS)
 
 
 def domain_to_skill_name(domain: str) -> str:
@@ -773,19 +911,64 @@ def is_error_page(page: dict) -> tuple[bool, str]:
     return False, ""
 
 
+def _norm_url(u: str) -> str:
+    """Comparison key for URLs: lowercase host without www./port, no fragment/query,
+    no trailing slash. Only used to compare, never stored."""
+    try:
+        pr = urlparse((u or "").strip())
+    except ValueError:
+        return (u or "").strip().lower()
+    host = pr.netloc.lower().split(":")[0].rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    path = pr.path.rstrip("/") or "/"
+    return f"{host}{path}"
+
+
+def redirect_reason(page: dict, known: set[str]) -> str:
+    """Why a redirected page should be dropped, or "" to keep it.
+
+    Firecrawl v2 follows redirects (301/302/308) and reports both URLs:
+    metadata.sourceURL is what we asked for, metadata.url is where we landed.
+      - landed on another site       -> drop ("redirect off-site")
+      - landed on a page we also have -> drop (a duplicate alias of that page)
+      - landed on a new same-site URL -> keep (the content is real; it stays keyed by
+        the mapped URL so incremental refresh keeps matching it)
+    `known` holds _norm_url() of every mapped/scraped source URL.
+    """
+    md = page.get("metadata", {}) or {}
+    src, final = md.get("sourceURL") or "", md.get("url") or ""
+    if not src or not final or _norm_url(src) == _norm_url(final):
+        return ""
+    if not _same_domain(final, urlparse(src).netloc):
+        return f"redirect off-site -> {final}"
+    if _norm_url(final) in known:
+        return f"redirect -> {final} (duplicate)"
+    return ""
+
+
 def drop_error_pages(pages: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
     """Split scraped pages into (real_content, dropped) where dropped is [(url, reason)].
 
     Applied before assembly so a 404/soft-404 never becomes a skill page — and so a
     re-run can't re-pollute the folder with the same dead URLs (they're rejected every
-    time, regardless of the sitemap).
+    time, regardless of the sitemap). Redirect aliases (a mapped URL that 301s to
+    another page we also have, or to another site) are dropped the same way, so the
+    skill never holds two copies of one page.
     """
+    known = {
+        _norm_url((p.get("metadata", {}) or {}).get("sourceURL", ""))
+        for p in pages
+    }
     kept: list[dict] = []
     dropped: list[tuple[str, str]] = []
     for page in pages:
+        url = (page.get("metadata", {}) or {}).get("sourceURL", "?")
         is_error, reason = is_error_page(page)
+        if not is_error:
+            reason = redirect_reason(page, known - {_norm_url(url)})
+            is_error = bool(reason)
         if is_error:
-            url = (page.get("metadata", {}) or {}).get("sourceURL", "?")
             dropped.append((url, reason))
         else:
             kept.append(page)
@@ -1261,10 +1444,10 @@ def _scrape_links_api_call(url: str, api_key: str) -> list:
     }
     payload = {"url": url, "formats": ["links"], "onlyMainContent": False, "blockAds": True}
     resp = requests.post(
-        f"{FIRECRAWL_BASE}/v2/scrape", headers=headers, json=payload,
-        timeout=REQUEST_TIMEOUT,
+        f"{FIRECRAWL_API}/scrape", headers=headers, json=payload,
+        timeout=(10, 90),
     )
-    resp.raise_for_status()
+    _raise_for_status(resp)
     data = resp.json()
     if not data.get("success"):
         raise RuntimeError(
@@ -1284,6 +1467,8 @@ def discover_homepage_links(map_url: str, api_key: str) -> list[str]:
     domain = urlparse(map_url).netloc
     try:
         raw_links = _scrape_links_api_call(map_url, api_key)
+    except FirecrawlCreditsExhausted:
+        raise
     except Exception as e:
         logger.warning(f"Homepage link discovery failed ({e}) — continuing with map URLs only")
         return []
@@ -1319,6 +1504,10 @@ def _map_website_api_call(
     list (TTL of several minutes) that can miss pages published moments ago — the
     cause of an incremental re-run reporting "0 new" right after a page goes live.
     The map costs 1 credit whether cached or fresh, so there is no cost downside.
+
+    v2 (/v2/map): `links` is a list of {url, title, description} objects (v1 returned
+    strings; both are accepted). `sitemap: "include"` combines the sitemap with
+    Firecrawl's own discovery, the v2 default spelled out so a change can't surprise us.
     """
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -1330,13 +1519,14 @@ def _map_website_api_call(
         "ignoreQueryParameters": True,
         "limit": limit,
         "ignoreCache": True,
+        "sitemap": "include",
     }
 
     resp = requests.post(
-        f"{FIRECRAWL_BASE}/v1/map", headers=headers, json=payload,
-        timeout=REQUEST_TIMEOUT,
+        f"{FIRECRAWL_API}/map", headers=headers, json=payload,
+        timeout=(10, 120),  # a big site's map can take over 30 s
     )
-    resp.raise_for_status()
+    _raise_for_status(resp)
     data = resp.json()
 
     if not data.get("success"):
@@ -1344,7 +1534,26 @@ def _map_website_api_call(
             f"Map API returned success=false: {json.dumps(data, indent=2)[:500]}"
         )
 
-    return data.get("links", [])
+    return links_to_urls(data.get("links", []))
+
+
+def links_to_urls(links: list) -> list[str]:
+    """Map `links` (v2 objects {url,...} or v1-style strings) -> unique URL strings, in order.
+
+    v2 /map can list one page twice, as http:// and https:// (seen live on 13 Dec 2026).
+    Those collapse into one entry, and the https:// form wins.
+    """
+    by_key: dict[str, str] = {}
+    for item in links or []:
+        u = item if isinstance(item, str) else (item or {}).get("url", "")
+        u = (u or "").strip()
+        if not u:
+            continue
+        key = u.split("://", 1)[-1]
+        prev = by_key.get(key)
+        if prev is None or (prev.startswith("http://") and u.startswith("https://")):
+            by_key[key] = u
+    return list(by_key.values())
 
 
 def map_website(
@@ -1530,8 +1739,13 @@ def map_website(
 
 
 @retry(**RETRY_CONFIG)
-def _batch_submit_api_call(urls: list[str], api_key: str) -> dict:
-    """Submit a batch scrape request with automatic retries."""
+def _batch_submit_api_call(urls: list[str], api_key: str, force_refresh: bool = False) -> dict:
+    """Submit a batch scrape request with automatic retries.
+
+    v2 notes: `maxAge` (default 2 days) lets Firecrawl answer from its page cache, which is
+    faster and costs the same; --force-refresh sends maxAge 0 for a truly fresh copy.
+    `ignoreInvalidURLs` keeps one malformed URL from rejecting the whole batch with a 400.
+    """
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -1562,13 +1776,16 @@ def _batch_submit_api_call(urls: list[str], api_key: str) -> dict:
         ],
         "removeBase64Images": True,
         "blockAds": True,
+        "ignoreInvalidURLs": True,
     }
+    if force_refresh:
+        payload["maxAge"] = 0
 
     resp = requests.post(
-        f"{FIRECRAWL_BASE}/v2/batch/scrape", headers=headers, json=payload,
+        f"{FIRECRAWL_API}/batch/scrape", headers=headers, json=payload,
         timeout=REQUEST_TIMEOUT,
     )
-    resp.raise_for_status()
+    _raise_for_status(resp)
     data = resp.json()
 
     if not data.get("success"):
@@ -1588,10 +1805,10 @@ def _batch_poll_api_call(batch_id: str, api_key: str) -> dict:
     }
 
     resp = requests.get(
-        f"{FIRECRAWL_BASE}/v2/batch/scrape/{batch_id}", headers=headers,
+        f"{FIRECRAWL_API}/batch/scrape/{batch_id}", headers=headers,
         timeout=REQUEST_TIMEOUT,
     )
-    resp.raise_for_status()
+    _raise_for_status(resp)
     return resp.json()
 
 
@@ -1604,7 +1821,7 @@ def _batch_next_page_api_call(next_url: str, api_key: str) -> dict:
     }
 
     resp = requests.get(next_url, headers=headers, timeout=REQUEST_TIMEOUT)
-    resp.raise_for_status()
+    _raise_for_status(resp)
     return resp.json()
 
 
@@ -1662,7 +1879,9 @@ def batch_scrape(
         else:
             # Submit new batch
             try:
-                resp_data = _batch_submit_api_call(batch_urls, api_key)
+                resp_data = _batch_submit_api_call(batch_urls, api_key, force_refresh)
+            except FirecrawlCreditsExhausted:
+                raise
             except Exception as e:
                 logger.error(f"Batch {batch_num} submit failed after retries: {e}")
                 state["batches"][batch_id] = {
@@ -1677,6 +1896,10 @@ def batch_scrape(
 
             firecrawl_batch_id = resp_data["id"]
             print(f"  Batch ID: {firecrawl_batch_id}")
+            invalid = resp_data.get("invalidURLs") or []
+            if invalid:
+                print(f"  Firecrawl skipped {_plural(len(invalid), 'invalid URL')}: "
+                      + ", ".join(invalid[:5]) + (" ..." if len(invalid) > 5 else ""))
 
             # Save state as polling (for resume on crash)
             state["batches"][batch_id] = {
@@ -1705,6 +1928,8 @@ def batch_scrape(
 
             try:
                 status_data = _batch_poll_api_call(firecrawl_batch_id, api_key)
+            except FirecrawlCreditsExhausted:
+                raise
             except Exception as e:
                 logger.error(f"Poll failed after retries: {e}")
                 state["batches"][batch_id]["status"] = "failed"
@@ -1720,9 +1945,9 @@ def batch_scrape(
             if status == "completed":
                 poll_succeeded = True
                 break
-            if status == "failed":
+            if status in ("failed", "cancelled"):
                 state["batches"][batch_id]["status"] = "failed"
-                state["batches"][batch_id]["error"] = "batch_failed"
+                state["batches"][batch_id]["error"] = f"batch_{status}"
                 save_state(workspace_dir, state)
                 break
 
@@ -2390,8 +2615,8 @@ def prompt_cost_approval(
       - Scrape: ~5 credits per page
     """
     scrape_count = len(urls_to_scrape)
-    scrape_cost = scrape_count * 5
-    total_cost = 1 + scrape_cost
+    scrape_cost = scrape_count * CREDITS_PER_PAGE
+    total_cost = CREDITS_PER_MAP + scrape_cost
 
     # Detect new vs update by checking for existing SKILL.md
     skill_md_path = os.path.join(output_dir, "SKILL.md")
@@ -2802,6 +3027,15 @@ def _run_install(owner: str, repo_name: str, skill_name: str) -> None:
 
 
 def main():
+    try:
+        _main()
+    except FirecrawlCreditsExhausted as e:
+        logger.error(str(e))
+        print_no_credits()
+        sys.exit(EXIT_NO_CREDITS)
+
+
+def _main():
     config = parse_args()
     # --skip-scrape reassembles from the repo's committed cache; no Firecrawl key needed.
     api_key = ""
@@ -3141,6 +3375,7 @@ def _run_pipeline(
             if not approved:
                 print_cancelled_message(config.domain)
                 sys.exit(0)
+            require_credits(api_key, len(urls_to_scrape) * CREDITS_PER_PAGE)
 
         # Step 2b: Batch scrape new URLs
         if urls_to_scrape:
@@ -3172,14 +3407,15 @@ def _run_pipeline(
     pages, dropped_errors = drop_error_pages(pages)
     if dropped_errors:
         total_scraped = len(pages) + len(dropped_errors)
-        print(f"\n  Skipped {_plural(len(dropped_errors), 'error page')} "
-              f"(404 / not-found) — not adding to the skill:")
+        print(f"\n  Skipped {_plural(len(dropped_errors), 'page')} "
+              f"(404 / not-found / redirect alias) — not adding to the skill:")
         for url, reason in dropped_errors[:8]:
             print(f"    [{reason}] {url}")
         if len(dropped_errors) > 8:
             print(f"    ... and {len(dropped_errors) - 8} more")
 
-        ratio = len(dropped_errors) / total_scraped if total_scraped else 0.0
+        n_errors = sum(1 for _u, r in dropped_errors if not r.startswith("redirect"))
+        ratio = n_errors / total_scraped if total_scraped else 0.0
         if ratio >= ERROR_PAGE_RATIO_WARN:
             print(f"\n  [QUALITY] {ratio:.0%} of scraped pages were error pages "
                   f"({len(dropped_errors)}/{total_scraped}). The site's sitemap is likely "

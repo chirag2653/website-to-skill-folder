@@ -293,11 +293,21 @@ to create/push the repo (use `--owner` for orgs you can write to).
 The pipeline retries with exponential backoff. If it still fails, wait and rerun —
 cached batches won't repeat.
 
+**Stopped with "Firecrawl credits are exhausted" (exit code 4)?**
+Before any credit is spent the pipeline reads the key's balance (`GET /v2/team/credit-usage`, free),
+and again right before scraping; a 402 mid-run stops it the same way. Nothing is ever bought or
+topped up. Tell the user the remaining and needed credits it printed and ask for a key with credits;
+then re-run the same command (completed batches are cached, so it resumes). On Windows the key is
+read from the User environment variable `FIRECRAWL_API_KEY` first, so a swapped key works without
+restarting the app.
+
 **"API key missing" or 401?**
 Check the key starts with `fc-`. Get a free key at https://firecrawl.dev.
 
 ## Cost
 
-1 Firecrawl credit (map) + ~5 credits per page scraped.
+All calls use Firecrawl's v2 API (v1 was retired on 10 Dec 2026 and answers 410).
+
+1 Firecrawl credit (map) + ~5 credits per page scraped. The balance check is free.
 Example: 100-page site ≈ 501 credits. Incremental re-runs only pay for new pages.
 `--skip-scrape` costs 0 credits.
