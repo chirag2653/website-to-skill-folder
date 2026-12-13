@@ -94,8 +94,20 @@ def node_available() -> bool:
     return shutil.which("npx") is not None and shutil.which("node") is not None
 
 
+def _os_user_firecrawl_key() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            val, _ = winreg.QueryValueEx(k, "FIRECRAWL_API_KEY")
+        return bool(str(val).strip())
+    except OSError:
+        return False
+
+
 def firecrawl_key_present() -> bool:
-    if os.environ.get("FIRECRAWL_API_KEY", "").strip():
+    if _os_user_firecrawl_key() or os.environ.get("FIRECRAWL_API_KEY", "").strip():
         return True
     env_local = Path(__file__).parent / ".env.local"
     if env_local.exists():

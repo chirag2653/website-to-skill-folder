@@ -1,5 +1,6 @@
 {
   "name": "website-to-skill-folder",
+  "version": "1.1.0",
   "description": "Convert any website into an AI-searchable skill folder — scrapes pages via Firecrawl and generates ripgrep-searchable markdown with YAML frontmatter that agents can search without loading every page.",
   "author": {
     "name": "Chirag Jain",
