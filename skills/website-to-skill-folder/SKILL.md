@@ -178,6 +178,7 @@ installed on the machine yet.
 | `--visibility public\|private` | Visibility for a **new** repo (default: private). Ignored on updates |
 | `--description "..."` | One-line site description for the generated SKILL.md |
 | `--max-pages N` | Limit pages scraped — directly controls Firecrawl credit cost |
+| `--min-credits N` | Credit floor: stop before the scrape (exit 4) if the run would leave the key with fewer than N credits. Default: env `FIRECRAWL_MIN_CREDITS`, else 0 (no floor). Set it when several projects share one key |
 | `--yes` / `-y` | **Always use from agents.** Auto-approve cost + visibility prompts |
 | `--dry-run` | Sync + map + show cost estimate, then exit (no scrape, no push) |
 | `--skip-scrape` | Rebuild the skill from the repo's committed cache and push — no scrape, no Firecrawl key |
@@ -297,7 +298,8 @@ cached batches won't repeat.
 Before any credit is spent the pipeline reads the key's balance (`GET /v2/team/credit-usage`, free),
 and again right before scraping; a 402 mid-run stops it the same way. Nothing is ever bought or
 topped up. Tell the user the remaining and needed credits it printed and ask for a key with credits;
-then re-run the same command (completed batches are cached, so it resumes). On Windows the key is
+then re-run the same command (completed batches are cached, so it resumes). If it says it would go **below its credit floor**, the key can pay but a floor was set
+(`--min-credits` / `FIRECRAWL_MIN_CREDITS`): offer an incremental run, a lower floor, or another key. On Windows the key is
 read from the User environment variable `FIRECRAWL_API_KEY` first, so a swapped key works without
 restarting the app.
 
@@ -311,3 +313,5 @@ All calls use Firecrawl's v2 API (v1 was retired on 10 Dec 2026 and answers 410)
 1 Firecrawl credit (map) + ~5 credits per page scraped. The balance check is free.
 Example: 100-page site ≈ 501 credits. Incremental re-runs only pay for new pages.
 `--skip-scrape` costs 0 credits.
+Every run prints one line before the scrape: pages, full re-scrape or incremental, the cost and the
+balance left after. A dry run prints the same run type and says if the real run would stop.

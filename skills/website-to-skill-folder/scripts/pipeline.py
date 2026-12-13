@@ -180,6 +180,7 @@ class PipelineInput(BaseModel):
     link_discovery: bool = True  # First/force runs backfill discovery from homepage links when the sitemap is thin/missing
     dry_run: bool = False  # Show what would happen without scraping
     yes: bool = False  # Auto-approve cost + visibility prompts (skip interactive confirmation)
+    min_credits: int = 0  # Never let a scrape take the key below this balance (0 = no floor)
     owner: str | None = None  # GitHub owner (account/org); auto-derived from gh if None
     visibility: str | None = None  # "public" | "private" | None (prompt; default private)
     no_install: bool = False  # Skip npx skills install after the GitHub push
@@ -358,6 +359,16 @@ def parse_args() -> PipelineInput:
         help="Max URLs to discover in map step (default: 100000, effectively unlimited)",
     )
     parser.add_argument(
+        "--min-credits",
+        type=int,
+        default=None,
+        help=(
+            "Credit floor: stop before the scrape (exit 4) if it would leave the key with fewer "
+            "than N credits. Default: env FIRECRAWL_MIN_CREDITS, else 0 (no floor). A shared key "
+            "can set a floor so one full re-scrape never drains it."
+        ),
+    )
+    parser.add_argument(
         "--max-pages",
         type=int,
         default=None,
@@ -489,6 +500,7 @@ def parse_args() -> PipelineInput:
             link_discovery=not args.no_link_discovery,
             dry_run=args.dry_run,
             yes=args.yes,
+            min_credits=resolve_min_credits(args.min_credits),
             owner=args.owner,
             visibility=args.visibility,
             no_install=args.no_install,
@@ -808,18 +820,73 @@ def validate_api_key(api_key: str) -> dict:
     return info
 
 
-def require_credits(api_key: str, needed: int) -> None:
-    """Stop (exit 4) before the scrape when the key clearly can't pay for it.
+def resolve_min_credits(cli_value) -> int:
+    """The credit floor: --min-credits wins, then env FIRECRAWL_MIN_CREDITS, else 0 (no floor)."""
+    if cli_value is not None:
+        raw = cli_value
+    else:
+        raw = os.environ.get("FIRECRAWL_MIN_CREDITS", "").strip() or 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"ERROR: FIRECRAWL_MIN_CREDITS must be a whole number, got {raw!r}")
+    if val < 0:
+        raise SystemExit(f"ERROR: the credit floor can't be negative, got {val}")
+    return val
+
+
+def credit_verdict(remaining, needed: int, min_credits: int = 0) -> str:
+    """'ok', 'short' (can't pay for this run) or 'floor' (would cross the floor). None = unknown: 'ok'."""
+    if remaining is None:
+        return "ok"
+    if remaining < needed:
+        return "short"
+    if min_credits and remaining - needed < min_credits:
+        return "floor"
+    return "ok"
+
+
+def cost_line(pages: int, full: bool, remaining=None) -> str:
+    """One honest line: how many pages, which kind of run, what it costs, what is left after."""
+    cost = pages * CREDITS_PER_PAGE
+    kind = "full re-scrape" if full else "incremental"
+    line = f"  Scraping {_plural(pages, 'page')} ({kind}), about {cost} credits"
+    if remaining is not None:
+        line += f"; about {remaining - cost} left after (now {remaining})"
+    return line
+
+
+def require_credits(api_key: str, needed: int, min_credits: int = 0,
+                    pages: int | None = None, full: bool = False) -> None:
+    """Stop (exit 4) before the scrape when the key can't pay for it, or when paying would
+    take it below the floor (min_credits).
 
     Re-reads the balance right before spending, since other runs may share the key.
     An unknown balance never blocks the run; a 402 mid-run is still caught.
     """
     info = get_remaining_credits(api_key)
-    if info["status"] == "no-credits" or (
-        info["status"] == "ok" and info["remaining"] is not None and info["remaining"] < needed
-    ):
-        print_no_credits(remaining=info["remaining"], needed=needed)
+    remaining = info["remaining"] if info["status"] in ("ok", "no-credits") else None
+    if pages is not None:
+        print(cost_line(pages, full, remaining))
+    verdict = "short" if info["status"] == "no-credits" else credit_verdict(remaining, needed, min_credits)
+    if verdict == "short":
+        print_no_credits(remaining=remaining, needed=needed)
         sys.exit(EXIT_NO_CREDITS)
+    if verdict == "floor":
+        print_floor_stop(remaining, needed, min_credits)
+        sys.exit(EXIT_NO_CREDITS)
+
+
+def print_floor_stop(remaining: int, needed: int, min_credits: int) -> None:
+    print("\n" + "=" * 60)
+    print("STOPPED: this run would take the key below its credit floor")
+    print("=" * 60)
+    print(f"  Remaining credits: {remaining}")
+    print(f"  Needed (estimate): ~{needed}")
+    print(f"  Floor:             {min_credits} (left after would be ~{remaining - needed})")
+    print("  Nothing was scraped and nothing was bought.")
+    print("  Options: a cheaper incremental run, a lower --min-credits (0 = no floor),")
+    print("           or a Firecrawl key with more credits in FIRECRAWL_API_KEY.")
 
 
 def domain_to_skill_name(domain: str) -> str:
@@ -3296,6 +3363,18 @@ def _run_pipeline(
                 print(f"  Max pages:    {config.max_pages} (would cap scraping)")
             print(f"\n  Estimated cost to scrape: ~{1 + scrape_cost} Firecrawl credits")
             print(f"    (1 credit for map already used + ~{scrape_cost} for {_plural(scrape_count, 'page')})")
+            print(f"  Run type:     {'full re-scrape (--force-refresh)' if config.force_refresh else 'incremental (new pages only)'}")
+            if scrape_count:
+                info = get_remaining_credits(api_key)
+                rem = info["remaining"] if info["status"] in ("ok", "no-credits") else None
+                verdict = credit_verdict(rem, scrape_cost, config.min_credits)
+                if rem is not None:
+                    floor = f", floor {config.min_credits}" if config.min_credits else ""
+                    print(f"  Credits:      {rem} now, about {rem - scrape_cost} after{floor}")
+                if verdict == "short":
+                    print("\n  The real run WOULD STOP: the key can't pay for this scrape.")
+                elif verdict == "floor":
+                    print(f"\n  The real run WOULD STOP: it would go below the {config.min_credits}-credit floor.")
             if scrape_count == 0 and deleted == 0:
                 print(f"\n  Already up to date — nothing to scrape or remove.")
             elif scrape_count == 0:
@@ -3375,7 +3454,9 @@ def _run_pipeline(
             if not approved:
                 print_cancelled_message(config.domain)
                 sys.exit(0)
-            require_credits(api_key, len(urls_to_scrape) * CREDITS_PER_PAGE)
+            require_credits(api_key, len(urls_to_scrape) * CREDITS_PER_PAGE,
+                            min_credits=config.min_credits, pages=len(urls_to_scrape),
+                            full=config.force_refresh)
 
         # Step 2b: Batch scrape new URLs
         if urls_to_scrape:

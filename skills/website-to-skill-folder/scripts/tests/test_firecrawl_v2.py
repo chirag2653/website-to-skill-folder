@@ -150,6 +150,65 @@ class CreditTests(unittest.TestCase):
             pipeline.require_credits("fc-x", needed=50)  # unknown never blocks
 
 
+class CreditFloorTests(unittest.TestCase):
+    """Issue 9: a full re-scrape that the key could pay for still drained a shared key
+    below the floor the run was told to keep. The floor stops it before any scrape."""
+
+    def _get(self, remaining):
+        return mock.patch.object(pipeline.requests, "get", return_value=FakeResp(
+            200, {"success": True, "data": {"remainingCredits": remaining}}, method="GET"))
+
+    def test_floor_stops_a_run_the_key_could_pay_for(self):
+        # The 13 Dec case: ~4,600 left, a ~1,525-credit full run, a 4,000 floor.
+        with self._get(4600), mock.patch("builtins.print") as pr:
+            with self.assertRaises(SystemExit) as cm:
+                pipeline.require_credits("fc-x", needed=1525, min_credits=4000, pages=305, full=True)
+        self.assertEqual(cm.exception.code, pipeline.EXIT_NO_CREDITS)
+        out = " ".join(str(c) for c in pr.call_args_list)
+        self.assertIn("credit floor", out)
+        self.assertIn("full re-scrape", out)
+
+    def test_no_floor_keeps_old_behaviour(self):
+        with self._get(4600), mock.patch("builtins.print"):
+            pipeline.require_credits("fc-x", needed=1525)  # no exit
+            pipeline.require_credits("fc-x", needed=1525, min_credits=0)  # no exit
+
+    def test_run_that_stays_above_floor_proceeds(self):
+        with self._get(4600), mock.patch("builtins.print") as pr:
+            pipeline.require_credits("fc-x", needed=90, min_credits=4000, pages=18, full=False)
+        self.assertTrue(any("incremental" in str(c) and "4510 left after" in str(c)
+                            for c in pr.call_args_list))
+
+    def test_unknown_balance_never_blocks_even_with_floor(self):
+        with mock.patch.object(pipeline.requests, "get", return_value=FakeResp(500, {}, method="GET")), \
+                _no_sleep_retry(), mock.patch("builtins.print"):
+            pipeline.require_credits("fc-x", needed=1525, min_credits=4000)  # no exit
+
+    def test_short_still_wins_over_floor(self):
+        self.assertEqual(pipeline.credit_verdict(100, 150, 4000), "short")
+        self.assertEqual(pipeline.credit_verdict(4600, 1525, 4000), "floor")
+        self.assertEqual(pipeline.credit_verdict(4600, 1525, 0), "ok")
+        self.assertEqual(pipeline.credit_verdict(None, 1525, 4000), "ok")
+
+    def test_floor_from_flag_env_or_default(self):
+        with mock.patch.dict(os.environ, {"FIRECRAWL_MIN_CREDITS": "3000"}):
+            self.assertEqual(pipeline.resolve_min_credits(None), 3000)
+            self.assertEqual(pipeline.resolve_min_credits(500), 500)  # flag wins
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(pipeline.resolve_min_credits(None), 0)
+        with mock.patch.dict(os.environ, {"FIRECRAWL_MIN_CREDITS": "lots"}):
+            with self.assertRaises(SystemExit):
+                pipeline.resolve_min_credits(None)
+        with self.assertRaises(SystemExit):
+            pipeline.resolve_min_credits(-1)
+
+    def test_cli_flag_reaches_config(self):
+        argv = ["pipeline.py", "https://example.com", "--dry-run", "--min-credits", "4000", "--no-install"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, {}, clear=False):
+            cfg = pipeline.parse_args()
+        self.assertEqual(cfg.min_credits, 4000)
+
+
 class BatchV2Tests(unittest.TestCase):
     def _submit(self, force):
         ok = FakeResp(200, {"success": True, "id": "b1", "invalidURLs": []})
